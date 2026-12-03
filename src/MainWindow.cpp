@@ -777,10 +777,24 @@ struct AsyncGitCommandState {
     std::vector<std::wstring> args;
     bool refreshCommitsAfter = true;
     std::wstring cleanupFilePath;
+    std::vector<std::wstring> extraCleanupFilePaths;
     std::wstring postSuccessProjectPath;
     HANDLE cancelEvent = nullptr;
     GitCommandResult result;
 };
+
+void DeleteCleanupFiles(
+    const std::wstring& primary,
+    const std::vector<std::wstring>& extras) {
+    if (!primary.empty()) {
+        DeleteFileW(primary.c_str());
+    }
+    for (const std::wstring& path : extras) {
+        if (!path.empty()) {
+            DeleteFileW(path.c_str());
+        }
+    }
+}
 
 struct AsyncGitOutputState {
     std::wstring text;
@@ -4591,9 +4605,7 @@ DWORD WINAPI MainWindow::AsyncGitCommandThread(LPVOID param) {
         state->result = GitRunner::RunGitCommand(state->repoPath, preCommand, state->cancelEvent, postOutput);
         flushOutput();
         if (!state->result.success || state->result.cancelled) {
-            if (!state->cleanupFilePath.empty()) {
-                DeleteFileW(state->cleanupFilePath.c_str());
-            }
+            DeleteCleanupFiles(state->cleanupFilePath, state->extraCleanupFilePaths);
             if (!PostMessageW(state->hwnd, WM_APP_GIT_COMMAND_DONE, 0, reinterpret_cast<LPARAM>(state))) {
                 if (state->cancelEvent != nullptr) {
                     CloseHandle(state->cancelEvent);
@@ -4607,9 +4619,7 @@ DWORD WINAPI MainWindow::AsyncGitCommandThread(LPVOID param) {
 
     state->result = GitRunner::RunGitCommand(state->repoPath, state->args, state->cancelEvent, postOutput);
     flushOutput();
-    if (!state->cleanupFilePath.empty()) {
-        DeleteFileW(state->cleanupFilePath.c_str());
-    }
+    DeleteCleanupFiles(state->cleanupFilePath, state->extraCleanupFilePaths);
     if (!PostMessageW(state->hwnd, WM_APP_GIT_COMMAND_DONE, 0, reinterpret_cast<LPARAM>(state))) {
         if (state->cancelEvent != nullptr) {
             CloseHandle(state->cancelEvent);
@@ -6537,7 +6547,8 @@ void MainWindow::StartAsyncGitCommand(
     const std::vector<std::wstring>& args,
     bool refreshCommitsAfter,
     const std::wstring& cleanupFilePath,
-    const std::vector<std::vector<std::wstring>>& preCommands) {
+    const std::vector<std::vector<std::wstring>>& preCommands,
+    const std::vector<std::wstring>& extraCleanupFilePaths) {
     auto* state = new AsyncGitCommandState();
     state->hwnd = hwnd_;
     state->repoPath = repoPath;
@@ -6545,14 +6556,13 @@ void MainWindow::StartAsyncGitCommand(
     state->args = args;
     state->refreshCommitsAfter = refreshCommitsAfter;
     state->cleanupFilePath = cleanupFilePath;
+    state->extraCleanupFilePaths = extraCleanupFilePaths;
     state->cancelEvent = currentCancelEvent_;
 
     const HANDLE thread = CreateThread(
         nullptr, 0, MainWindow::AsyncGitCommandThread, state, 0, nullptr);
     if (thread == nullptr) {
-        if (!cleanupFilePath.empty()) {
-            DeleteFileW(cleanupFilePath.c_str());
-        }
+        DeleteCleanupFiles(cleanupFilePath, extraCleanupFilePaths);
         delete state;
         commandRunning_ = false;
         if (currentCancelEvent_ != nullptr) {
@@ -6571,7 +6581,8 @@ void MainWindow::RunSimpleCommand(
     const std::vector<std::wstring>& args,
     bool refreshCommitsAfter,
     const std::wstring& cleanupFilePath,
-    const std::vector<std::vector<std::wstring>>& preCommands) {
+    const std::vector<std::vector<std::wstring>>& preCommands,
+    const std::vector<std::wstring>& extraCleanupFilePaths) {
     const std::wstring path = GetSelectedProjectPath();
     if (path.empty()) {
         MessageBoxW(hwnd_, LoadStringResource(IDS_MSG_SELECT_REPO).c_str(),
@@ -6601,7 +6612,7 @@ void MainWindow::RunSimpleCommand(
     AppendLog(L"Running git command in background...");
     currentCommandOutputColor_ = kLogDefaultText;
     AppendLog(L"$ " + BuildGitCommandText(args));
-    StartAsyncGitCommand(path, args, refreshCommitsAfter, cleanupFilePath, preCommands);
+    StartAsyncGitCommand(path, args, refreshCommitsAfter, cleanupFilePath, preCommands, extraCleanupFilePaths);
 }
 
 void MainWindow::RunGitInit(const std::wstring& requestedPath) {
@@ -6786,8 +6797,17 @@ void MainWindow::RunCommit() {
 
     wchar_t tempPath[MAX_PATH] = {};
     wchar_t tempFile[MAX_PATH] = {};
+    wchar_t addSpecFile[MAX_PATH] = {};
+    wchar_t commitSpecFile[MAX_PATH] = {};
     GetTempPathW(MAX_PATH, tempPath);
-    GetTempFileNameW(tempPath, L"gcm", 0, tempFile);
+    if (GetTempFileNameW(tempPath, L"gcm", 0, tempFile) == 0 ||
+        GetTempFileNameW(tempPath, L"gps", 0, addSpecFile) == 0 ||
+        GetTempFileNameW(tempPath, L"gps", 0, commitSpecFile) == 0) {
+        DeleteCleanupFiles(tempFile, {addSpecFile, commitSpecFile});
+        MessageBoxW(hwnd_, L"Failed to create temporary files for commit.",
+                    LoadStringResource(IDS_APP_TITLE).c_str(), MB_ICONERROR);
+        return;
+    }
 
     const std::string utf8 = WideToUtf8(message);
     {
@@ -6795,11 +6815,36 @@ void MainWindow::RunCommit() {
         output.write(utf8.data(), static_cast<std::streamsize>(utf8.size()));
     }
 
-    std::vector<std::wstring> addCommand = {L"add", L"-A", L"--"};
-    addCommand.insert(addCommand.end(), selectedAddPaths.begin(), selectedAddPaths.end());
-    std::vector<std::wstring> commitCommand = {L"commit", L"-F", tempFile, L"--"};
-    commitCommand.insert(commitCommand.end(), selectedCommitPaths.begin(), selectedCommitPaths.end());
-    RunSimpleCommand(commitCommand, true, tempFile, {addCommand});
+    // 用 NUL 分隔的 UTF-8 路径列表代替命令行参数，避免 Windows 命令行长度上限。
+    auto writePathspecFile = [](const wchar_t* file, const std::vector<std::wstring>& paths) -> bool {
+        std::ofstream output(file, std::ios::binary | std::ios::trunc);
+        if (!output.is_open()) {
+            return false;
+        }
+        for (const std::wstring& path : paths) {
+            if (path.empty()) {
+                continue;
+            }
+            const std::string utf8Path = WideToUtf8(path);
+            output.write(utf8Path.data(), static_cast<std::streamsize>(utf8Path.size()));
+            output.put('\0');
+        }
+        return output.good();
+    };
+    if (!writePathspecFile(addSpecFile, selectedAddPaths) ||
+        !writePathspecFile(commitSpecFile, selectedCommitPaths)) {
+        DeleteCleanupFiles(tempFile, {addSpecFile, commitSpecFile});
+        MessageBoxW(hwnd_, L"Failed to write temporary path list for commit.",
+                    LoadStringResource(IDS_APP_TITLE).c_str(), MB_ICONERROR);
+        return;
+    }
+
+    const std::wstring addPathspecArg = L"--pathspec-from-file=" + std::wstring(addSpecFile);
+    const std::wstring commitPathspecArg = L"--pathspec-from-file=" + std::wstring(commitSpecFile);
+    std::vector<std::wstring> addCommand = {L"add", L"-A", addPathspecArg, L"--pathspec-file-nul"};
+    std::vector<std::wstring> commitCommand = {
+        L"commit", L"-F", tempFile, commitPathspecArg, L"--pathspec-file-nul"};
+    RunSimpleCommand(commitCommand, true, tempFile, {addCommand}, {addSpecFile, commitSpecFile});
 }
 
 bool MainWindow::ShowRevertConflictWindow(const std::wstring& repoPath, const std::wstring& commitHash) {

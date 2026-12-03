@@ -91,13 +91,15 @@ private:
         const std::vector<std::wstring>& args,
         bool refreshCommitsAfter = true,
         const std::wstring& cleanupFilePath = L"",
-        const std::vector<std::vector<std::wstring>>& preCommands = {});
+        const std::vector<std::vector<std::wstring>>& preCommands = {},
+        const std::vector<std::wstring>& extraCleanupFilePaths = {});
     void StartAsyncGitCommand(
         const std::wstring& repoPath,
         const std::vector<std::wstring>& args,
         bool refreshCommitsAfter,
         const std::wstring& cleanupFilePath,
-        const std::vector<std::vector<std::wstring>>& preCommands = {});
+        const std::vector<std::vector<std::wstring>>& preCommands = {},
+        const std::vector<std::wstring>& extraCleanupFilePaths = {});
     void RunGitInit(const std::wstring& repoPath = L"");
     void RunCommit();
     void RunRevertSelectedCommit(const std::wstring& hash);
